@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "envcheck"
+version = "0.3.0"
+description = "Zero-dependency project & environment health check CLI for developers (.env, .gitignore, large files & secret checks)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+  { name = "Carl Henneh" }
+]
+keywords = ["cli", "python", "security", "dotenv", "devops", "developer-tools"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Environment :: Console",
+]
+
+[project.scripts]
+envcheck = "envcheck:main"
+
+[tool.setuptools]
+py-modules = ["envcheck"]
