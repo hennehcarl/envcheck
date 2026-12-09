@@ -42,6 +42,8 @@ No `pip` packages or virtual environments needed—just Python 3:
 | `path` | Target project directory | `.` (current folder) |
 | `--max-mb` | Flag files at or above this size in MB | `10.0` |
 | `--no-color` | Disable ANSI color output | Auto-detected |
+| `--json` | Output structured JSON for CI and scripts | `false` |
+| `--version` | Show CLI version | - |
 
 ## Exit Codes
 

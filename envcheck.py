@@ -1,182 +1,209 @@
 #!/usr/bin/env python3
-"""
-envcheck v0.2 — Project & Environment Doctor for Developers
-Zero external dependencies. Cross-platform (Windows, Linux/Chromebook, macOS).
-"""
+"""envcheck - Zero-dependency project & environment health check CLI."""
 
 import argparse
+import json
 import os
 import re
 import shutil
 import sys
 from pathlib import Path
 
-SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
-TOOLS_TO_CHECK = ["git", "python3", "node", "npm"]
+VERSION = "0.3.0"
+
+REQUIRED_TOOLS = ["git", "python3", "node", "npm"]
+
 SECRET_PATTERNS = [
-    re.compile(r"(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*['\"][A-Za-z0-9_\-]{16,}['\"]", re.I),
-    re.compile(r"\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"),
+    (r"sk-[A-Za-z0-9]{20,}", "OpenAI-style API key"),
+    (r"ghp_[A-Za-z0-9]{36}", "GitHub personal access token"),
+    (r"AKIA[0-9A-Z]{16}", "AWS access key ID"),
+    (r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----", "Private key block"),
+    (r"(?i)(api_key|secret_key|password|token)\s*=\s*['\"][^'\"]{8,}['\"]", "Hardcoded credential assignment"),
 ]
 
-ANSI = {
-    "PASS": "\033[32m",   # Green
-    "WARN": "\033[33m",   # Yellow
-    "FAIL": "\033[31m",   # Red
-    "BOLD": "\033[1m",
-    "DIM": "\033[2m",
-    "RESET": "\033[0m",
-}
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
 
 
-def colorize(text: str, code: str, enabled: bool) -> str:
-    if not enabled:
-        return text
-    return f"{ANSI.get(code, '')}{text}{ANSI['RESET']}"
+class Styler:
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+
+    def wrap(self, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.enabled else text
+
+    def bold(self, text: str) -> str:
+        return self.wrap("1", text)
+
+    def green(self, text: str) -> str:
+        return self.wrap("32", text)
+
+    def yellow(self, text: str) -> str:
+        return self.wrap("33", text)
+
+    def red(self, text: str) -> str:
+        return self.wrap("31", text)
 
 
-def parse_env_keys(path: Path) -> dict[str, str]:
-    keys = {}
-    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
+def parse_env_keys(filepath: Path) -> dict[str, str]:
+    entries = {}
+    for line in filepath.read_text(encoding="utf-8", errors="ignore").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
-        k, v = line.split("=", 1)
-        keys[k.strip()] = v.strip().strip("'\"")
-    return keys
+        key, _, val = stripped.partition("=")
+        entries[key.strip()] = val.strip().strip("'\"")
+    return entries
 
 
-def check_tools(results: list[tuple[str, str]]):
-    for tool in TOOLS_TO_CHECK:
-        found = shutil.which(tool)
-        if found:
-            results.append(("PASS", f"Tool available: {tool} ({found})"))
+def check_tools(results: list[dict]) -> None:
+    for tool in REQUIRED_TOOLS:
+        path = shutil.which(tool)
+        if path:
+            results.append({"status": "PASS", "check": "tool", "message": f"Tool available: {tool} ({path})"})
         else:
-            results.append(("WARN", f"Tool not found: {tool}"))
+            results.append({"status": "WARN", "check": "tool", "message": f"Tool missing from PATH: {tool}"})
 
 
-def check_env_files(target: Path, results: list[tuple[str, str]]):
-    env_path = target / ".env"
-    example_path = target / ".env.example"
+def check_env_files(root: Path, results: list[dict]) -> None:
+    env_file = root / ".env"
+    example_file = root / ".env.example"
 
-    if not example_path.exists() and not env_path.exists():
-        results.append(("WARN", "No .env or .env.example found in project root"))
+    if not env_file.exists() and not example_file.exists():
+        results.append({"status": "WARN", "check": "env", "message": "No .env or .env.example found in project root"})
         return
 
-    if example_path.exists() and not env_path.exists():
-        results.append(("FAIL", ".env.example exists, but .env is missing"))
+    if example_file.exists() and not env_file.exists():
+        results.append({"status": "FAIL", "check": "env", "message": ".env.example exists, but .env is missing"})
         return
 
-    if env_path.exists():
-        env_map = parse_env_keys(env_path)
-        empty_keys = [k for k, v in env_map.items() if v == ""]
+    if env_file.exists():
+        env_data = parse_env_keys(env_file)
+        empty_keys = [k for k, v in env_data.items() if not v]
         if empty_keys:
-            results.append(("WARN", f".env has empty values for: {', '.join(empty_keys)}"))
+            results.append({"status": "WARN", "check": "env", "message": f"Empty values in .env: {', '.join(empty_keys)}"})
         else:
-            results.append(("PASS", f".env present ({len(env_map)} keys set)"))
+            results.append({"status": "PASS", "check": "env", "message": f".env loaded ({len(env_data)} variable(s) set)"})
 
-        if example_path.exists():
-            ex_map = parse_env_keys(example_path)
-            missing = [k for k in ex_map if k not in env_map]
+        if example_file.exists():
+            example_data = parse_env_keys(example_file)
+            missing = [k for k in example_data if k not in env_data]
             if missing:
-                results.append(("FAIL", f"Missing keys from .env (from .env.example): {', '.join(missing)}"))
+                results.append({"status": "FAIL", "check": "env", "message": f"Missing keys from .env (from .env.example): {', '.join(missing)}"})
             else:
-                results.append(("PASS", "All .env.example keys are present in .env"))
+                results.append({"status": "PASS", "check": "env", "message": "All .env.example keys present in .env"})
 
 
-def check_gitignore(target: Path, results: list[tuple[str, str]]):
-    gitignore_path = target / ".gitignore"
-    has_env = (target / ".env").exists()
-    present_ignore_dirs = [d for d in ("node_modules", "__pycache__", ".venv", "venv", "dist", "build") if (target / d).exists()]
-
-    if not (has_env or present_ignore_dirs or (target / ".git").exists()):
+def check_gitignore(root: Path, results: list[dict]) -> None:
+    gitignore = root / ".gitignore"
+    if not gitignore.exists():
+        results.append({"status": "WARN", "check": "gitignore", "message": "No .gitignore file found in project root"})
         return
 
-    if not gitignore_path.exists():
-        if has_env or present_ignore_dirs:
-            results.append(("FAIL", "Missing .gitignore while sensitive/build artifacts exist"))
-        else:
-            results.append(("WARN", "Git repo detected without a .gitignore file"))
-        return
-
-    content = gitignore_path.read_text(encoding="utf-8", errors="ignore")
-    if has_env and ".env" not in content:
-        results.append(("FAIL", ".env exists, but '.env' is not listed in .gitignore"))
-    elif has_env:
-        results.append(("PASS", ".env is covered by .gitignore"))
-
-    uncovered = [d for d in present_ignore_dirs if d not in content]
-    if uncovered:
-        results.append(("WARN", f"Directories present but not in .gitignore: {', '.join(uncovered)}"))
+    lines = [line.strip() for line in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()]
+    if any(line in {".env", "*.env", ".env*"} for line in lines):
+        results.append({"status": "PASS", "check": "gitignore", "message": ".env is covered by .gitignore"})
+    elif (root / ".env").exists():
+        results.append({"status": "FAIL", "check": "gitignore", "message": ".env exists but is NOT listed in .gitignore"})
+    else:
+        results.append({"status": "WARN", "check": "gitignore", "message": ".env is not listed in .gitignore"})
 
 
-def check_large_files_and_secrets(target: Path, max_mb: float, results: list[tuple[str, str]]):
+def check_files(root: Path, max_mb: float, results: list[dict]) -> None:
+    max_bytes = max_mb * 1024 * 1024
     large_files = []
     secret_hits = []
-    limit_bytes = int(max_mb * 1024 * 1024)
 
-    for root, dirs, files in os.walk(target):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for fname in files:
-            if fname == ".env":
-                continue
-            fpath = Path(root) / fname
-            rel = str(fpath.relative_to(target))
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            rel = fpath.relative_to(root)
             try:
                 size = fpath.stat().st_size
             except OSError:
                 continue
 
-            if size >= limit_bytes:
+            if size >= max_bytes:
                 large_files.append(f"{rel} ({size / (1024 * 1024):.1f} MB)")
 
-            if size <= 1_000_000:
-                content = fpath.read_text(encoding="utf-8", errors="ignore")
-                for pat in SECRET_PATTERNS:
-                    if pat.search(content):
-                        secret_hits.append(rel)
-                        break
+            if fname.startswith(".env") or size > 1024 * 1024:
+                continue
+
+            try:
+                content = fpath.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+
+            for pattern, label in SECRET_PATTERNS:
+                if re.search(pattern, content):
+                    secret_hits.append(f"{rel} ({label})")
+                    break
 
     if large_files:
-        results.append(("WARN", f"Large files (>= {max_mb} MB): {', '.join(large_files[:5])}"))
+        results.append({"status": "WARN", "check": "size", "message": f"Large files >= {max_mb} MB: {', '.join(large_files)}"})
     else:
-        results.append(("PASS", f"No files >= {max_mb} MB found"))
+        results.append({"status": "PASS", "check": "size", "message": f"No files >= {max_mb} MB found"})
 
     if secret_hits:
-        results.append(("FAIL", f"Potential hardcoded secret pattern in: {', '.join(secret_hits[:5])}"))
+        results.append({"status": "FAIL", "check": "secrets", "message": f"Potential secrets found: {', '.join(secret_hits)}"})
     else:
-        results.append(("PASS", "No obvious hardcoded secret patterns detected"))
+        results.append({"status": "PASS", "check": "secrets", "message": "No obvious hardcoded secret patterns detected"})
 
 
-def main():
-    parser = argparse.ArgumentParser(prog="envcheck", description="Quick project & environment health check")
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Zero-dependency project & environment health check CLI.")
     parser.add_argument("path", nargs="?", default=".", help="Target project directory (default: current folder)")
-    parser.add_argument("--max-mb", type=float, default=10.0, help="Flag files at or above this size in MB (default: 10)")
+    parser.add_argument("--max-mb", type=float, default=10.0, help="Warn on files at or above this size in MB (default: 10.0)")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Output report as JSON for CI/scripts")
+    parser.add_argument("--version", action="version", version=f"envcheck {VERSION}")
     args = parser.parse_args()
 
-    use_color = (not args.no_color) and sys.stdout.isatty()
-    target = Path(args.path).resolve()
-    if not target.exists() or not target.is_dir():
-        print(f"{colorize('[FAIL]', 'FAIL', use_color)} Target directory does not exist: {target}")
-        sys.exit(2)
+    root = Path(args.path).resolve()
+    if not root.is_dir():
+        if args.as_json:
+            print(json.dumps({"error": f"Directory not found: {root}"}, indent=2))
+        else:
+            print(f"Error: Directory not found: {root}", file=sys.stderr)
+        return 2
 
-    results: list[tuple[str, str]] = []
+    results: list[dict] = []
     check_tools(results)
-    check_env_files(target, results)
-    check_gitignore(target, results)
-    check_large_files_and_secrets(target, args.max_mb, results)
+    check_env_files(root, results)
+    check_gitignore(root, results)
+    check_files(root, args.max_mb, results)
 
-    header = colorize(f"=== envcheck report: {target.name} ===", "BOLD", use_color)
-    print(f"\n{header}")
-    for status, msg in results:
-        tag = colorize(f"[{status}]", status, use_color)
-        print(f"  {tag} {msg}")
+    fails = sum(1 for r in results if r["status"] == "FAIL")
+    warns = sum(1 for r in results if r["status"] == "WARN")
 
-    fails = sum(1 for s, _ in results if s == "FAIL")
-    warns = sum(1 for s, _ in results if s == "WARN")
-    print(f"\nSummary: {fails} fail(s), {warns} warning(s)\n")
-    sys.exit(1 if fails > 0 else 0)
+    if args.as_json:
+        payload = {
+            "version": VERSION,
+            "project": root.name,
+            "path": str(root),
+            "summary": {"fails": fails, "warnings": warns, "passed": len(results) - fails - warns},
+            "checks": results,
+        }
+        print(json.dumps(payload, indent=2))
+        return 1 if fails > 0 else 0
+
+    use_color = not args.no_color and sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+    style = Styler(use_color)
+
+    print(f"\n{style.bold(f'=== envcheck report: {root.name} ===')}")
+    for item in results:
+        status = item["status"]
+        if status == "PASS":
+            tag = style.green("[PASS]")
+        elif status == "WARN":
+            tag = style.yellow("[WARN]")
+        else:
+            tag = style.red("[FAIL]")
+        print(f"  {tag} {item['message']}")
+
+    print(f"\n{style.bold('Summary:')} {fails} fail(s), {warns} warning(s)\n")
+    return 1 if fails > 0 else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
